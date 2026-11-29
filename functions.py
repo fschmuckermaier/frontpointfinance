@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
@@ -324,6 +326,21 @@ def ever_depleted(runs, upto_idx=None):
     return np.array([np.any(np.asarray(r[:end]) <= 0) for r in runs])
 
 
+def deflate_runs(runs, inflation_value, inflation_factors=None):
+    """
+    Converts nominal portfolio paths to today's money, as an array shaped
+    like `runs` (n_paths x time+1). Under stochastic inflation each path is
+    deflated by its own realized cumulative inflation (`inflation_factors`,
+    as returned by run_simulations); otherwise by the constant-rate factor
+    (1 + inflation_value%)^year, where index 0 (today) has factor 1.
+    """
+    runs_array = np.asarray(runs, dtype=float)
+    if inflation_factors is not None:
+        return runs_array / np.asarray(inflation_factors, dtype=float)
+    years = np.arange(runs_array.shape[-1])
+    return runs_array / (1 + 0.01 * inflation_value) ** years
+
+
 def depletion_age(runs, start_age):
     """
     For each path in `runs`, the age at which it first hits <= 0, or NaN if
@@ -614,6 +631,77 @@ def sample_inflation_path(time, mean, std=DEFAULT_INFLATION_STD, phi=DEFAULT_INF
     return path
 
 
+DEFAULT_CASH_REAL_RATE_STD = 0.75  # yearly innovation std (pp) of the cash real rate
+DEFAULT_CASH_REAL_RATE_PHI = 0.85  # AR(1) persistence: real-rate regimes last years, not months
+CASH_RATE_FLOOR = -0.5  # % — roughly the lowest ECB deposit rate on record (2019-2022)
+
+
+def sample_cash_rate_path(time, inflation_path, mean_rate, inflation_mean,
+                          real_std=DEFAULT_CASH_REAL_RATE_STD,
+                          real_phi=DEFAULT_CASH_REAL_RATE_PHI,
+                          floor=CASH_RATE_FLOOR):
+    """
+    Simulates one yearly cash/money-market yield path (%, nominal) that
+    follows inflation with a one-year lag plus a slowly drifting real rate:
+
+        r_t   = max(pi_{t-1} + rho_t, floor)
+        rho_t = rho_bar + phi * (rho_{t-1} - rho_bar) + eps_t,   eps_t ~ N(0, real_std)
+        rho_bar = mean_rate - inflation_mean
+
+    A money-market fund (the default FI holding, DBX0AN, tracks the ECB
+    overnight rate) earns roughly the policy rate, which central banks set
+    in reaction to *recent* inflation — so its yield catches up with an
+    inflation spike a year late (2022: ~8% inflation, ~0% cash) instead of
+    paying a fixed rate regardless of the economy. The persistent real-rate
+    term lets multi-year regimes happen that an independent-per-year draw
+    can't produce, e.g. near-zero/negative cash yields for years on end
+    (2015-2021), or a stretch of positive real yields.
+
+    Calibration: rho_bar keeps the long-run average yield at `mean_rate`
+    when inflation averages `inflation_mean`, so the "expected FI return"
+    input keeps its meaning. pi_{-1} (the year before the plan starts) is
+    taken as inflation_mean, and rho starts at rho_bar — a "no unusual rate
+    regime today" assumption, mirroring sample_inflation_path. The defaults
+    give an unconditional real-rate std of ~1.4pp, in line with the spread
+    of decade-average Euro-area real short rates (~+1% in 1999-2008, ~-1.5%
+    in 2009-2021). The floor slightly raises the average (by ~0.03pp at the
+    defaults) — not compensated for. Real-rate shocks are not correlated
+    with stock returns (a deliberate simplification).
+
+    Always draws exactly `time` normal variates, whatever the parameters,
+    so a seeded caller's later draws stay aligned (common random numbers).
+
+    Parameters:
+        time (int): Number of years.
+        inflation_path (float or array-like): Realized yearly inflation (%)
+            — one path from sample_inflation_path, or a constant rate.
+        mean_rate (float): Long-run average nominal cash yield (%).
+        inflation_mean (float): Long-run average inflation (%) that
+            mean_rate is quoted against.
+        real_std, real_phi (float): Real-rate innovation std (pp) and
+            AR(1) persistence.
+        floor (float): Lowest possible nominal yield (%).
+
+    Returns:
+        path (np.array): length-`time` array of yearly nominal yields (%).
+    """
+    time = int(time)
+    innovations = np.random.normal(0.0, real_std, size=time)
+    if hasattr(inflation_path, "__len__"):
+        inflation_path = np.asarray(inflation_path, dtype=float)
+    else:
+        inflation_path = np.full(time, float(inflation_path))
+    lagged_inflation = np.concatenate(([inflation_mean], inflation_path[:-1]))
+
+    rho_bar = mean_rate - inflation_mean
+    rho = rho_bar
+    path = np.empty(time)
+    for year in range(time):
+        rho = rho_bar + real_phi * (rho - rho_bar) + innovations[year]
+        path[year] = max(lagged_inflation[year] + rho, floor)
+    return path
+
+
 def _cumulative_inflation_factor(rate_path):
     """
     Length-`len(rate_path)` array of cumulative inflation factors from a
@@ -659,6 +747,9 @@ def run_simulation_portfolio(
         pdf_fi="gaussian",
         crash=False,
         crash_prob=3,
+        fi_rate_schedule=None,
+        sell_rebalance_band=None,
+        diagnostics=None,
     ):
         """
         Simulates portfolio path with stocks and fixed income over 'time' years,
@@ -707,15 +798,38 @@ def run_simulation_portfolio(
             allocation_schedule (array-like of float): Optional, length `time`.
                 When given, overrides `target_stock_allocation` per year with a
                 target stock fraction (0-1) that can change over the run (e.g.
-                100% equity while accumulating, then a lower share in
-                retirement — a two-phase glidepath). Whenever the target
-                changes from one year to the next, the portfolio is actively
-                rebalanced to the new target at the start of that year: the
-                overweight sleeve is sold FIFO (realizing gains and paying
-                tax) and the proceeds buy the underweight one, so the shift
-                has a real tax cost. Drift *within* a phase is not force-sold
-                every year — it's left to the cashflow nudging below. Build
-                one with build_two_phase_allocation().
+                100% equity while accumulating, gliding down toward
+                retirement — see build_glidepath()). How the portfolio
+                follows a changing target depends on sell_rebalance_band
+                (below): with it unset, every target change triggers an
+                immediate rebalance to the new target at the start of that
+                year; with it set, the target is tracked within a band
+                instead. Either way, selling realizes gains FIFO and pays tax,
+                so de-risking has a real tax cost.
+            sell_rebalance_band (float): Optional, percentage points. When
+                given (and rebalance=True), at the start of every year the
+                actual stock share is compared with that year's target, and
+                only if it is off by more than this band is the overweight
+                sleeve sold back to target — one consistent rule for drift
+                and for a moving glidepath target alike. Between sales,
+                savings/withdrawals steer toward the target first (see
+                rebalance_threshold), which costs no tax. This is how a
+                glide is followed tax-efficiently: small yearly target steps
+                accumulate as drift and are only realized once they exceed
+                the band. None (default) keeps the older behavior: no sales
+                for drift, and a full rebalance whenever an
+                allocation_schedule target changes.
+            fi_rate_schedule (array-like of float): Optional, length `time`.
+                Per-year nominal FI yield (%), e.g. from
+                sample_cash_rate_path() — replaces the constant av_return_fi
+                as the mean of each year's FI return draw (std_fi stays as
+                extra year-to-year noise around it). None (default) uses
+                av_return_fi every year.
+            diagnostics (dict): Optional. When given, filled with
+                "stock_share" — a length-`time`+1 array of the actual stock
+                share (0-1) at the start (index 0) and end of each year, NaN
+                once the portfolio is empty — so a caller can show how
+                closely the realized allocation followed its target.
             gkv_gap_schedule (array-like of bool): Optional, length `time`.
                 Marks years spent retired but not yet drawing gesetzliche
                 Rente — no KVdR coverage yet, so the person is freiwillig
@@ -811,6 +925,13 @@ def run_simulation_portfolio(
 
 
         effective_threshold = 0.01 * rebalance_threshold if rebalance else 1.0
+        sell_band = (
+            0.01 * sell_rebalance_band
+            if (rebalance and sell_rebalance_band is not None) else None
+        )
+        stock_share_path = np.full(int(time) + 1, np.nan)
+        if starting_capital > 0:
+            stock_share_path[0] = initial_alloc
 
         for year in range(int(time)):
 
@@ -885,12 +1006,26 @@ def run_simulation_portfolio(
             remaining_allowance = tax_free_allowance
             taxable_capital_income_this_year = 0.0
 
-            # --- Active rebalance on a target change (glidepath transition) ---
-            # Fires only when this year's target differs from last year's, e.g.
-            # de-risking at retirement. Sells the overweight sleeve (realizing
-            # gains + tax) to buy the underweight one, before this year's
-            # returns and cashflow, so the year is lived at the new allocation.
-            if allocation_schedule is not None and abs(current_target - prev_target) > 1e-9:
+            # --- Selling to follow the target (drift or a glidepath step) ---
+            # Sells the overweight sleeve (realizing gains + tax) to buy the
+            # underweight one, before this year's returns and cashflow, so the
+            # year is lived at the target. With a sell band: only once the
+            # actual mix is off target by more than the band (small glide
+            # steps accumulate until then, while cashflows steer toward the
+            # target for free). Without one: whenever the scheduled target
+            # changes from last year's (e.g. a one-step shift at retirement).
+            if sell_band is not None:
+                stock_val_now = _lots_value(stock_lots)
+                total_val_now = stock_val_now + _lots_value(fi_lots)
+                needs_sale = (
+                    total_val_now > 0
+                    and abs(stock_val_now / total_val_now - current_target) > sell_band + 1e-9
+                )
+            else:
+                needs_sale = (
+                    allocation_schedule is not None and abs(current_target - prev_target) > 1e-9
+                )
+            if needs_sale:
                 remaining_allowance, taxable_gain_rebalance = _rebalance_to_target(
                     stock_lots, fi_lots, current_target, remaining_allowance, effective_tax
                 )
@@ -927,8 +1062,12 @@ def run_simulation_portfolio(
             # No crash correlation modeled here: the default FI holding (DBX0AN,
             # an EUR overnight-rate tracker) is cash-like and doesn't reprice on
             # equity crashes. Revisit if modeling a duration-sensitive bond fund.
+            # Its yield is either constant (av_return_fi) or follows this path's
+            # own inflation-linked cash-rate path (fi_rate_schedule).
 
-            price_return_fi = av_return_fi
+            price_return_fi = (
+                fi_rate_schedule[year] if fi_rate_schedule is not None else av_return_fi
+            )
 
             yr_return_fi = annual_return(
                 pdf_fi, price_return_fi, std_fi
@@ -1005,24 +1144,55 @@ def run_simulation_portfolio(
 
                 # Stocks: dividends (already taxed above) cover the withdrawal first,
                 # any remainder is sold FIFO and only the realized gain is taxed.
+                stock_shortfall = 0.0
+                dividend_surplus = 0.0
                 if c_div_after_tax_stocks >= withdraw_stock:
-                    surplus = c_div_after_tax_stocks - withdraw_stock
-                    _add_lot(stock_lots, surplus)
+                    dividend_surplus = c_div_after_tax_stocks - withdraw_stock
                 else:
                     remaining_withdrawal_from_stocks = withdraw_stock - c_div_after_tax_stocks
-                    _, remaining_allowance, taxable_gain_stock_wd = _sell_lots_fifo(
+                    net_from_stocks, remaining_allowance, taxable_gain_stock_wd = _sell_lots_fifo(
                         stock_lots, remaining_withdrawal_from_stocks, remaining_allowance,
                         effective_tax, teilfreistellung_rate=GERMAN_TEILFREISTELLUNG_EQUITY,
                     )
                     taxable_capital_income_this_year += taxable_gain_stock_wd
+                    stock_shortfall = max(0.0, remaining_withdrawal_from_stocks - net_from_stocks)
 
                 # FI (no dividends): sold FIFO, only the realized gain is taxed.
                 # No Teilfreistellung here — a money-market/cash-like fund
                 # doesn't qualify for the equity-fund exemption tier.
-                _, remaining_allowance, taxable_gain_fi_wd = _sell_lots_fifo(
+                net_from_fi, remaining_allowance, taxable_gain_fi_wd = _sell_lots_fifo(
                     fi_lots, withdraw_fi, remaining_allowance, effective_tax, teilfreistellung_rate=0.0
                 )
                 taxable_capital_income_this_year += taxable_gain_fi_wd
+                fi_shortfall = max(0.0, withdraw_fi - net_from_fi)
+
+                # --- Spill-over: one sleeve can't cover its share ---
+                # The split above (overweight sleeve first, else by target)
+                # can ask a sleeve for more than it holds — e.g. after a crash
+                # leaves FI overweight, the whole withdrawal is routed to the
+                # small FI sleeve. Whatever it can't raise must come from the
+                # other sleeve (after-tax dividends first), otherwise that
+                # part of the spending would be paid out of thin air and the
+                # portfolio would look healthier than it is.
+                if fi_shortfall > 0 and dividend_surplus > 0:
+                    covered = min(dividend_surplus, fi_shortfall)
+                    dividend_surplus -= covered
+                    fi_shortfall -= covered
+                if fi_shortfall > 1e-9:
+                    _, remaining_allowance, taxable_gain_spill = _sell_lots_fifo(
+                        stock_lots, fi_shortfall, remaining_allowance,
+                        effective_tax, teilfreistellung_rate=GERMAN_TEILFREISTELLUNG_EQUITY,
+                    )
+                    taxable_capital_income_this_year += taxable_gain_spill
+                if stock_shortfall > 1e-9:
+                    _, remaining_allowance, taxable_gain_spill = _sell_lots_fifo(
+                        fi_lots, stock_shortfall, remaining_allowance, effective_tax,
+                        teilfreistellung_rate=0.0,
+                    )
+                    taxable_capital_income_this_year += taxable_gain_spill
+
+                # Dividends not needed for spending are reinvested as a new lot.
+                _add_lot(stock_lots, dividend_surplus)
 
             # --- Gap-phase Günstigerprüfung refund ---
             # Compares this year's actual realized capital income (dividends +
@@ -1051,8 +1221,11 @@ def run_simulation_portfolio(
                 infl_adj_yearly_invest *= (1 + 0.01 * inflation_rate)
 
             # --- Append ---
-            total_portfolio = _lots_value(stock_lots) + _lots_value(fi_lots)
+            stock_value_end = _lots_value(stock_lots)
+            total_portfolio = stock_value_end + _lots_value(fi_lots)
             portfolio_values.append(float(total_portfolio))
+            if total_portfolio > 0:
+                stock_share_path[year + 1] = stock_value_end / total_portfolio
 
             # If portfolio depleted and no further inflow could revive it, stop early.
             # For a schedule, that requires checking every remaining year rather than
@@ -1075,6 +1248,9 @@ def run_simulation_portfolio(
             if total_portfolio == 0 and can_stop_early:
                 portfolio_values.extend([0] * (int(time) - year - 1))
                 break
+
+        if diagnostics is not None:
+            diagnostics["stock_share"] = stock_share_path
 
         return portfolio_values, spending_multiplier_path
 
@@ -1113,6 +1289,11 @@ def run_simulations(n=1000,
                     guardrail_pension_schedule=None,
                     guardrail_band_pct=20,
                     guardrail_adjust_pct=10,
+                    cash_rate_linked=False,
+                    cash_real_rate_std=DEFAULT_CASH_REAL_RATE_STD,
+                    cash_real_rate_phi=DEFAULT_CASH_REAL_RATE_PHI,
+                    sell_rebalance_band=None,
+                    diagnostics=None,
                     seeds=None,
                     progress_callback=None):
     """
@@ -1176,14 +1357,32 @@ def run_simulations(n=1000,
             (default) leaves every path's cashflow entirely determined by
             cashflow_schedule/cashflow_builder_kwargs, unchanged from
             before this parameter existed.
+        cash_rate_linked (bool): When True, each path's FI yield follows its
+            own inflation-linked cash-rate path (see sample_cash_rate_path):
+            last year's inflation (that path's drawn inflation under
+            stochastic_inflation, else the constant inflation_value) plus a
+            persistent real rate, averaging average_annual_return_fi in the
+            long run. False (default) keeps the constant
+            average_annual_return_fi every year. The deterministic comp_run/
+            capital_run baselines always use the constant rate.
+        cash_real_rate_std, cash_real_rate_phi (float): See
+            sample_cash_rate_path's real_std / real_phi.
+        sell_rebalance_band (float): See run_simulation_portfolio. Applied
+            to the random paths and to the zero-volatility comp_run alike.
+        diagnostics (dict): Optional. When given, filled with
+            "stock_share_paths" — one length-`time`+1 array per path of the
+            actual stock share (see run_simulation_portfolio's diagnostics).
         seeds (array-like of int): Optional, one RNG seed per path (length n).
             When given, path i always draws the exact same sequence of random
             returns regardless of other parameters (common random numbers).
             Used by the goal-seek solvers below so that the probability of
             success is a smooth, monotonic function of the searched-over
             variable instead of fresh Monte Carlo noise at every trial. Also
-            seeds that path's stochastic inflation draw, if enabled, drawn
-            immediately after seeding and before the return-path draws.
+            seeds that path's stochastic inflation and cash-rate draws, if
+            enabled — drawn in that order immediately after seeding and
+            before the return-path draws, and always the same number of
+            them, so the allocation (or anything else) being varied never
+            shifts which random numbers a path's returns use.
         progress_callback (callable): Optional callback for progress updates (0 to 1).
 
     Returns:
@@ -1234,6 +1433,7 @@ def run_simulations(n=1000,
         pdf_fi="gaussian",
         crash=False,
         crash_prob=0,
+        sell_rebalance_band=sell_rebalance_band,
     )
 
     # Compute change of capital without any returns or volatility. Just savings / withdrawals:
@@ -1269,6 +1469,7 @@ def run_simulations(n=1000,
     runs = []
     inflation_factors = [] if stochastic_inflation else None
     spending_multiplier_paths = [] if guardrail_base_schedule is not None else None
+    stock_share_paths = [] if diagnostics is not None else None
     infl_mean = inflation_mean if inflation_mean is not None else inflation_value
 
     for i in range(n):
@@ -1276,6 +1477,7 @@ def run_simulations(n=1000,
         if seeds is not None:
             np.random.seed(int(seeds[i]))
 
+        path_inflation = None
         if stochastic_inflation:
             # Drawn right after seeding, before the return-path draws below,
             # so it's part of the same reproducible per-path draw sequence.
@@ -1316,6 +1518,22 @@ def run_simulations(n=1000,
             path_guardrail_base = guardrail_base_schedule
             path_guardrail_pension = guardrail_pension_schedule
 
+        if cash_rate_linked:
+            # Drawn after the inflation path (whose realized rates it follows)
+            # and before any return draw — see `seeds` above.
+            path_fi_rate = sample_cash_rate_path(
+                time,
+                path_inflation if path_inflation is not None else inflation_value,
+                mean_rate=average_annual_return_fi,
+                inflation_mean=infl_mean if stochastic_inflation else inflation_value,
+                real_std=cash_real_rate_std,
+                real_phi=cash_real_rate_phi,
+            )
+        else:
+            path_fi_rate = None
+
+        path_diagnostics = {} if stock_share_paths is not None else None
+
         # Run one portfolio simulation path
         sim, sim_spending_multiplier = run_simulation_portfolio(
             starting_capital=starting_capital,
@@ -1348,20 +1566,29 @@ def run_simulations(n=1000,
             pdf_fi="gaussian",
             crash=crash,
             crash_prob=crash_prob,
+            fi_rate_schedule=path_fi_rate,
+            sell_rebalance_band=sell_rebalance_band,
+            diagnostics=path_diagnostics,
         )
 
         runs.append(sim)
         if spending_multiplier_paths is not None:
             spending_multiplier_paths.append(sim_spending_multiplier)
+        if stock_share_paths is not None:
+            stock_share_paths.append(path_diagnostics["stock_share"])
 
         # Update progress bar callback if provided
         if progress_callback is not None:
             progress_callback((i + 1) / n)
 
+    if diagnostics is not None:
+        diagnostics["stock_share_paths"] = stock_share_paths
+
     return runs, comp_run, capital_run, inflation_factors, spending_multiplier_paths
 
 
-def sweep_allocation(allocations, n, seeds=None, progress_callback=None, **kwargs):
+def sweep_allocation(allocations, n, seeds=None, progress_callback=None,
+                     allocation_schedule_fn=None, **kwargs):
     """
     Runs a batch of n simulations at each stock allocation in `allocations`
     (0-100), all against the same seeds, holding every other parameter
@@ -1379,44 +1606,233 @@ def sweep_allocation(allocations, n, seeds=None, progress_callback=None, **kwarg
             Monte Carlo noise.
         progress_callback (callable): Optional callback (0 to 1), called
             once per allocation tested.
+        allocation_schedule_fn (callable): Optional, maps a swept allocation
+            (%) to a per-year allocation_schedule (see run_simulations) —
+            for plans whose allocation changes over time, so the sweep can
+            vary one phase of it while keeping the rest of the schedule
+            exactly as in the main run. None (default) sweeps a single
+            constant allocation for the whole horizon.
         **kwargs: Forwarded to run_simulations (all parameters except
-            asset_allocation, n, and seeds, which are set here).
+            asset_allocation, n, seeds and allocation_schedule, which are
+            set here).
 
     Returns:
-        results (list of (allocation, runs)): One entry per allocation
-            tested, in the given order.
+        results (list of (allocation, runs, inflation_factors)): One entry
+            per allocation tested, in the given order. inflation_factors is
+            run_simulations' per-path cumulative inflation (None unless
+            stochastic_inflation is on), needed to deflate that batch to
+            today's money correctly.
     """
     if seeds is None:
         seeds = np.random.randint(0, 2**31 - 1, size=n)
 
     results = []
     for i, alloc in enumerate(allocations):
-        runs, _, _, _, _ = run_simulations(n=n, asset_allocation=alloc, seeds=seeds, **kwargs)
-        results.append((alloc, runs))
+        schedule = allocation_schedule_fn(alloc) if allocation_schedule_fn is not None else None
+        runs, _, _, inflation_factors, _ = run_simulations(
+            n=n, asset_allocation=alloc, seeds=seeds, allocation_schedule=schedule, **kwargs
+        )
+        results.append((alloc, runs, inflation_factors))
         if progress_callback is not None:
             progress_callback((i + 1) / len(allocations))
 
     return results
 
 
+def build_glidepath(time, retirement_year, start_alloc, retirement_alloc,
+                    glide_years_before=0, end_alloc=None, end_year=None):
+    """
+    Length-`time` array of target stock fractions (0-1), one per simulated
+    year (index = years from now), for a glidepath around retirement:
+
+      * `start_alloc` while working, until the glide begins;
+      * if glide_years_before > 0: a linear glide in that many equal yearly
+        steps, reaching `retirement_alloc` in the *last working year* (so
+        the de-risking sales — and their realized gains — land while still
+        employed, not in the first retirement year, where realized gains
+        would raise next year's freiwillige-GKV premium during the gap
+        before gesetzliche Rente; see gkv_gap_schedule). A glide that would
+        have begun before year 0 starts part-way through;
+      * if glide_years_before == 0: a one-step shift at retirement_year;
+      * `retirement_alloc` from retirement_year on, unless end_alloc and
+        end_year are given: then a linear move from retirement_alloc (at
+        retirement_year) to end_alloc (at end_year), held afterwards — a
+        "bond tent" / rising-equity glidepath when end_alloc is higher,
+        e.g. holding more FI only through the years before gesetzliche
+        Rente starts. If end_year <= retirement_year, end_alloc simply
+        applies from retirement onward.
+
+    Feed the result to run_simulations(allocation_schedule=...). How the
+    portfolio actually follows it (immediate rebalance on each change, or
+    within a sell band) is set there via sell_rebalance_band.
+    """
+    time = int(time)
+    years = np.arange(time, dtype=float)
+    alloc = np.full(time, float(start_alloc))
+
+    n_before = max(int(glide_years_before), 0)
+    if n_before > 0:
+        glide_start = retirement_year - n_before
+        gliding = (years >= glide_start) & (years < retirement_year)
+        alloc[gliding] = start_alloc + (retirement_alloc - start_alloc) * (
+            (years[gliding] - glide_start + 1) / n_before
+        )
+
+    retired = years >= retirement_year
+    alloc[retired] = float(retirement_alloc)
+    if end_alloc is not None and end_year is not None:
+        if end_year > retirement_year:
+            progress = np.clip((years[retired] - retirement_year) / (end_year - retirement_year), 0.0, 1.0)
+            alloc[retired] = retirement_alloc + (end_alloc - retirement_alloc) * progress
+        else:
+            alloc[retired] = float(end_alloc)
+
+    return alloc
+
+
 def build_two_phase_allocation(time, retirement_year, accumulation_stock_alloc,
                                retirement_stock_alloc):
     """
-    Length-`time` array of target stock fractions (0-1) for a two-phase
-    glidepath: `accumulation_stock_alloc` for the working years (year <
-    retirement_year) and `retirement_stock_alloc` from retirement onward.
-
-    Feed the result to run_simulations(allocation_schedule=...). The single
-    step down at retirement_year triggers one active rebalance there (see
-    run_simulation_portfolio), modelling a deliberate one-time de-risking with
-    its real tax cost, rather than a continuous year-by-year glide.
+    Length-`time` array of target stock fractions (0-1) for a one-step
+    shift at retirement: `accumulation_stock_alloc` for the working years
+    (year < retirement_year) and `retirement_stock_alloc` from retirement
+    onward. Shorthand for build_glidepath(..., glide_years_before=0).
     """
-    years = np.arange(int(time))
-    return np.where(
-        years < retirement_year,
-        float(accumulation_stock_alloc),
-        float(retirement_stock_alloc),
+    return build_glidepath(time, retirement_year, accumulation_stock_alloc, retirement_stock_alloc)
+
+
+# --- Allocation strategies (glidepath specs) ---
+#
+# A strategy is a small dict of percentages/ages rather than a finished
+# per-year array, because the array depends on the retirement year — which
+# the retirement-age solver varies — while the strategy itself doesn't:
+#   kind:           one of ALLOCATION_STRATEGY_KINDS
+#   start:          stock % while working
+#   at_retirement:  stock % at retirement (all kinds except "constant")
+#   years_before:   glide length in years ("glide" and "tent")
+#   end:            stock % the tent rises back to ("tent")
+#   end_age:        age by which it's back at `end` ("tent")
+ALLOCATION_STRATEGY_KINDS = ("constant", "step", "glide", "tent")
+
+
+def glidepath_schedule(spec, time, retirement_year, current_age):
+    """Per-year target stock fractions (0-1) for a strategy spec (see above)."""
+    kind = spec.get("kind", "constant")
+    if kind not in ALLOCATION_STRATEGY_KINDS:
+        raise ValueError(f"unknown allocation strategy kind: {kind!r}")
+    start = 0.01 * spec["start"]
+    if kind == "constant":
+        return np.full(int(time), start)
+    at_retirement = 0.01 * spec["at_retirement"]
+    years_before = spec.get("years_before", 0) if kind in ("glide", "tent") else 0
+    end_alloc = end_year = None
+    if kind == "tent":
+        end_alloc = 0.01 * spec["end"]
+        end_year = spec["end_age"] - current_age
+    return build_glidepath(time, retirement_year, start, at_retirement,
+                           glide_years_before=years_before,
+                           end_alloc=end_alloc, end_year=end_year)
+
+
+def describe_glidepath(spec):
+    """One-line human-readable summary of a strategy spec."""
+    kind = spec.get("kind", "constant")
+    if kind == "constant":
+        return f"{spec['start']:.0f}% stocks throughout"
+    if kind == "step":
+        return f"{spec['start']:.0f}% → {spec['at_retirement']:.0f}% stocks in one step at retirement"
+    glide = (
+        f"{spec['start']:.0f}% → {spec['at_retirement']:.0f}% stocks over the "
+        f"{spec['years_before']} years before retirement"
     )
+    if kind == "glide":
+        return glide
+    return f"{glide}, then back up to {spec['end']:.0f}% by age {spec['end_age']}"
+
+
+def compare_allocation_strategies(strategies, n, seeds=None, progress_callback=None, **kwargs):
+    """
+    Runs the same plan under several allocation strategies, all against the
+    same n seeds (common random numbers), so differences between strategies
+    reflect the allocation alone rather than different luck.
+
+    Parameters:
+        strategies (list of (label, allocation_schedule)): allocation_schedule
+            is a per-year target stock fraction array (e.g. from
+            glidepath_schedule).
+        n (int): Simulated paths per strategy.
+        seeds (array-like of int): Optional, shared by every strategy.
+        progress_callback (callable): Optional (0 to 1), once per strategy.
+        **kwargs: Forwarded to run_simulations (asset_allocation, if
+            present, is ignored — each strategy's schedule decides).
+
+    Returns:
+        results (list of dict): One per strategy, in order, with keys
+            label, schedule, runs, inflation_factors,
+            spending_multiplier_paths, stock_share_paths.
+    """
+    if seeds is None:
+        seeds = np.random.randint(0, 2**31 - 1, size=n)
+    kwargs = {k: v for k, v in kwargs.items() if k != "asset_allocation"}
+
+    results = []
+    for i, (label, schedule) in enumerate(strategies):
+        diagnostics = {}
+        runs, _, _, inflation_factors, spending_multiplier_paths = run_simulations(
+            n=n, seeds=seeds, allocation_schedule=schedule,
+            asset_allocation=100 * float(schedule[0]), diagnostics=diagnostics, **kwargs,
+        )
+        results.append({
+            "label": label,
+            "schedule": np.asarray(schedule, dtype=float),
+            "runs": runs,
+            "inflation_factors": inflation_factors,
+            "spending_multiplier_paths": spending_multiplier_paths,
+            "stock_share_paths": diagnostics["stock_share_paths"],
+        })
+        if progress_callback is not None:
+            progress_callback((i + 1) / len(strategies))
+
+    return results
+
+
+def summarize_strategy(result, retirement_year, start_age, inflation_value):
+    """
+    Headline outcome metrics for one compare_allocation_strategies() entry,
+    all money figures in today's money (each path deflated by its own
+    realized inflation when available):
+
+        p_never_depleted, wealth_at_retirement_p10/p50, end_value_p10/p50,
+        median_depletion_age (NaN if no path depletes), and — only when the
+        spending guardrail was on — spending_p10/spending_median: the
+        lifetime-average spending multiplier (share of planned spending
+        actually spent) at the 10th percentile / median across paths.
+    """
+    runs = result["runs"]
+    real = deflate_runs(runs, inflation_value, result.get("inflation_factors"))
+    ret_idx = int(np.clip(retirement_year, 0, real.shape[1] - 1))
+    ages = depletion_age(runs, start_age)
+
+    summary = {
+        "p_never_depleted": float(np.mean(~ever_depleted(runs))),
+        "wealth_at_retirement_p10": float(np.percentile(real[:, ret_idx], 10)),
+        "wealth_at_retirement_p50": float(np.percentile(real[:, ret_idx], 50)),
+        "end_value_p10": float(np.percentile(real[:, -1], 10)),
+        "end_value_p50": float(np.percentile(real[:, -1], 50)),
+        "median_depletion_age": (
+            float(np.nanmedian(ages)) if np.any(~np.isnan(ages)) else float("nan")
+        ),
+    }
+
+    mult_paths = result.get("spending_multiplier_paths")
+    if mult_paths:
+        averages = np.array([
+            np.nanmean(m) if np.any(~np.isnan(m)) else np.nan for m in mult_paths
+        ])
+        if np.any(~np.isnan(averages)):
+            summary["spending_p10"] = float(np.nanpercentile(averages, 10))
+            summary["spending_median"] = float(np.nanmedian(averages))
+    return summary
 
 
 def build_gkv_gap_schedule(time, retirement_year, gesetzliche_rente_start_year):
@@ -1636,15 +2052,26 @@ def solve_required_savings(
         ter_fi=0.1,
         crash=False,
         crash_prob=3,
+        cash_rate_linked=False,
+        cash_real_rate_std=DEFAULT_CASH_REAL_RATE_STD,
+        cash_real_rate_phi=DEFAULT_CASH_REAL_RATE_PHI,
+        sell_rebalance_band=None,
         n=300,
         max_iter=30,
         upper_bound=None,
         progress_callback=None,
+        target_in_todays_money=True,
     ):
     """
     Solves for the constant (inflation-adjusted) yearly investment needed so
     that, over `time` years, P(final portfolio value >= target_net_worth) is
     approximately target_probability / 100.
+
+    By default (target_in_todays_money=True) the target is in today's money:
+    each path's final value is deflated by (1 + inflation_value%)^time before
+    the comparison, so "1M € in 30 years" means 1M € of today's purchasing
+    power — matching how the yearly investment itself is quoted (today's
+    money, rising with inflation). False compares against the nominal value.
 
     Uses bisection with common random numbers: every candidate yearly
     investment is evaluated against the exact same n simulated return paths
@@ -1654,7 +2081,8 @@ def solve_required_savings(
     every trial.
 
     Parameters:
-        target_net_worth (float): Goal portfolio value (€) at year `time`.
+        target_net_worth (float): Goal portfolio value (€) at year `time`
+            (today's money unless target_in_todays_money=False).
         target_probability (float): Desired chance of reaching the goal (%).
         n (int): Simulated paths per bisection iteration. Kept low by
             default since a full search evaluates it many times; raise for a
@@ -1681,6 +2109,7 @@ def solve_required_savings(
     target = 0.01 * target_probability
     hi = upper_bound or max(target_net_worth / max(time, 1), 1000.0)
     tol = max(1.0, 0.0005 * hi)
+    final_deflator = (1 + 0.01 * inflation_value) ** time if target_in_todays_money else 1.0
 
     def evaluate(yearly_invest):
         runs, _, _, _, _ = run_simulations(
@@ -1693,8 +2122,10 @@ def solve_required_savings(
             ter=ter, dividend=dividend, average_annual_return_fi=average_annual_return_fi,
             std_on_return_fi=std_on_return_fi, ter_fi=ter_fi,
             crash=crash, crash_prob=crash_prob, seeds=seeds,
+            cash_rate_linked=cash_rate_linked, cash_real_rate_std=cash_real_rate_std,
+            cash_real_rate_phi=cash_real_rate_phi, sell_rebalance_band=sell_rebalance_band,
         )
-        final_values = np.array([r[-1] for r in runs])
+        final_values = np.array([r[-1] for r in runs]) / final_deflator
         return float(np.mean(final_values >= target_net_worth)), runs
 
     return _bisect_for_probability(
@@ -1723,6 +2154,10 @@ def solve_max_withdrawal(
         ter_fi=0.1,
         crash=False,
         crash_prob=3,
+        cash_rate_linked=False,
+        cash_real_rate_std=DEFAULT_CASH_REAL_RATE_STD,
+        cash_real_rate_phi=DEFAULT_CASH_REAL_RATE_PHI,
+        sell_rebalance_band=None,
         n=300,
         max_iter=30,
         progress_callback=None,
@@ -1771,6 +2206,8 @@ def solve_max_withdrawal(
             ter=ter, dividend=dividend, average_annual_return_fi=average_annual_return_fi,
             std_on_return_fi=std_on_return_fi, ter_fi=ter_fi,
             crash=crash, crash_prob=crash_prob, seeds=seeds,
+            cash_rate_linked=cash_rate_linked, cash_real_rate_std=cash_real_rate_std,
+            cash_real_rate_phi=cash_real_rate_phi, sell_rebalance_band=sell_rebalance_band,
         )
         return float(np.mean(ever_depleted(runs))), runs
 
@@ -1797,7 +2234,7 @@ def solve_retirement_age(
         tax=25,
         tax_free_allowance=GERMAN_TAX_FREE_ALLOWANCE,
         asset_allocation=70,
-        retirement_stock_alloc=None,
+        glidepath=None,
         rebalance=True,
         rebalance_threshold=5,
         pdf="studentt",
@@ -1810,6 +2247,10 @@ def solve_retirement_age(
         ter_fi=0.1,
         crash=False,
         crash_prob=3,
+        cash_rate_linked=False,
+        cash_real_rate_std=DEFAULT_CASH_REAL_RATE_STD,
+        cash_real_rate_phi=DEFAULT_CASH_REAL_RATE_PHI,
+        sell_rebalance_band=None,
         life_events=None,
         model_gkv_gap=False,
         gkv_zusatzbeitrag=None,
@@ -1838,12 +2279,14 @@ def solve_retirement_age(
             portfolio (%).
         accumulation_savings, retirement_spending: see
             build_life_cashflow_schedule.
-        asset_allocation (float): Stock allocation (%) while working.
-        retirement_stock_alloc (float): Optional stock allocation (%) from
-            retirement onward, if different from asset_allocation — a
-            two-phase glidepath (see build_two_phase_allocation). None
-            (default) keeps a single constant allocation throughout, same as
-            before this parameter existed.
+        asset_allocation (float): Stock allocation (%) — used throughout
+            unless `glidepath` is given.
+        glidepath (dict): Optional allocation strategy spec (see
+            glidepath_schedule) whose per-year schedule is rebuilt for every
+            candidate retirement year, since glides are anchored on
+            retirement. None (default) keeps asset_allocation constant.
+        cash_rate_linked, cash_real_rate_std, cash_real_rate_phi,
+        sell_rebalance_band: see run_simulations.
         versicherungsjahre_bisher, rente_at_nra_gross, regelaltersgrenze: see
             solve_gesetzliche_rente_gross. The gross gesetzliche Rente is
             re-solved every bisection iteration from the candidate
@@ -1916,10 +2359,8 @@ def solve_retirement_age(
             events=life_events,
         )
         allocation_schedule = (
-            build_two_phase_allocation(
-                time, ry, 0.01 * asset_allocation, 0.01 * retirement_stock_alloc
-            )
-            if retirement_stock_alloc is not None else None
+            glidepath_schedule(glidepath, time, ry, current_age)
+            if glidepath is not None else None
         )
         gkv_gap_schedule = (
             build_gkv_gap_schedule(
@@ -1943,6 +2384,8 @@ def solve_retirement_age(
             ter=ter, dividend=dividend, average_annual_return_fi=average_annual_return_fi,
             std_on_return_fi=std_on_return_fi, ter_fi=ter_fi,
             crash=crash, crash_prob=crash_prob, seeds=seeds,
+            cash_rate_linked=cash_rate_linked, cash_real_rate_std=cash_real_rate_std,
+            cash_real_rate_phi=cash_real_rate_phi, sell_rebalance_band=sell_rebalance_band,
         )
         return float(np.mean(~ever_depleted(runs))), runs
 
@@ -2024,10 +2467,7 @@ def plot_simulations(selected_x,
 
     runs_array = np.array(runs)
     deterministic_factor = (1 + 0.01 * inflation_value) ** np.arange(int(time) + 1)
-    if inflation_factors is not None:
-        real_runs_array = runs_array / np.array(inflation_factors)
-    else:
-        real_runs_array = runs_array / deterministic_factor
+    real_runs_array = deflate_runs(runs_array, inflation_value, inflation_factors)
     display_runs_array = real_runs_array if show_real else runs_array
     # capital_run is a single deterministic path (not a per-path outcome),
     # so it always deflates by the constant rate regardless of
@@ -2347,7 +2787,9 @@ def plot_simulations(selected_x,
 
 
 def plot_allocation_sweep(alloc_results, current_allocation, goal_metric_fn=None,
-                           goal_metric_label=None, low_pct=10, high_pct=90):
+                           goal_metric_label=None, low_pct=10, high_pct=90,
+                           x_label="Stock allocation [%]", value_transform=None,
+                           value_label="Final portfolio value [€]"):
     """
     Plot the risk/return tradeoff of final portfolio value against stock
     allocation, from a sweep_allocation() result: the median final value
@@ -2357,8 +2799,8 @@ def plot_allocation_sweep(alloc_results, current_allocation, goal_metric_fn=None
     downside — this band makes that tradeoff visible directly.
 
     Parameters:
-        alloc_results (list of (allocation, runs)): Output of
-            sweep_allocation().
+        alloc_results (list of (allocation, runs, inflation_factors)):
+            Output of sweep_allocation().
         current_allocation (float): The allocation actually used in the
             main result, marked with a vertical line for reference.
         goal_metric_fn (callable, optional): Maps a batch of runs to a
@@ -2370,12 +2812,20 @@ def plot_allocation_sweep(alloc_results, current_allocation, goal_metric_fn=None
             and its axis. Required if goal_metric_fn is given.
         low_pct, high_pct (float): Percentiles of final value to shade
             between.
+        x_label (str): x-axis title — names which allocation was swept.
+        value_transform (callable, optional): Maps (runs, inflation_factors)
+            to the array of final values to plot, e.g. deflated to today's
+            money via deflate_runs. None (default) plots nominal final values.
+        value_label (str): y-axis title matching value_transform's units.
 
     Returns:
         fig (plotly.graph_objects.Figure)
     """
-    allocations = [alloc for alloc, _ in alloc_results]
-    finals = [np.array([r[-1] for r in runs]) for _, runs in alloc_results]
+    allocations = [alloc for alloc, _, _ in alloc_results]
+    if value_transform is None:
+        finals = [np.array([r[-1] for r in runs]) for _, runs, _ in alloc_results]
+    else:
+        finals = [np.asarray(value_transform(runs, infl)) for _, runs, infl in alloc_results]
     lo_vals = [float(np.percentile(f, low_pct)) for f in finals]
     mid_vals = [float(np.percentile(f, 50)) for f in finals]
     hi_vals = [float(np.percentile(f, high_pct)) for f in finals]
@@ -2430,7 +2880,7 @@ def plot_allocation_sweep(alloc_results, current_allocation, goal_metric_fn=None
     )
 
     if goal_metric_fn is not None:
-        goal_values = [goal_metric_fn(runs) for _, runs in alloc_results]
+        goal_values = [goal_metric_fn(runs) for _, runs, _ in alloc_results]
         fig.add_trace(
             go.Scatter(
                 x=allocations,
@@ -2454,11 +2904,11 @@ def plot_allocation_sweep(alloc_results, current_allocation, goal_metric_fn=None
         annotation_position="top",
     )
 
-    fig.update_yaxes(title_text="Final portfolio value [€]", secondary_y=False)
+    fig.update_yaxes(title_text=value_label, secondary_y=False)
     fig.update_layout(
         height=380,
         margin=dict(l=40, r=40, t=30, b=40),
-        xaxis=dict(title="Stock allocation [%]", range=[0, 100]),
+        xaxis=dict(title=x_label, range=[0, 100]),
         legend=dict(orientation="h", y=-0.25),
     )
 
@@ -2498,5 +2948,154 @@ def plot_depletion_age_histogram(ages, unit_label="age"):
         yaxis_title="Number of paths",
         bargap=0.05,
         showlegend=False,
+    )
+    return fig
+
+
+# Categorical series colors (fixed slot order — assign by entity, never by
+# rank, so a strategy keeps its color when others are added or removed).
+# Light/dark steps of the same eight hues, validated for adjacent-pair
+# colorblind separation on line charts.
+SERIES_COLORS_LIGHT = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
+SERIES_COLORS_DARK = ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767"]
+
+
+def series_color(slot, dark=False):
+    """Color for categorical slot `slot` (0-based) in light or dark mode."""
+    palette = SERIES_COLORS_DARK if dark else SERIES_COLORS_LIGHT
+    return palette[slot % len(palette)]
+
+
+def _hex_to_rgba(hex_color, alpha):
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r}, {g}, {b}, {alpha})"
+
+
+def _add_retirement_marker(fig, retirement_age, row=None, col=None):
+    if retirement_age is None:
+        return
+    kwargs = dict(x=retirement_age, line_width=1, line_dash="dot", line_color="rgba(128,128,128,0.7)")
+    if row is not None:
+        kwargs.update(row=row, col=col)
+    fig.add_vline(**kwargs)
+
+
+def plot_allocation_preview(schedule, x_start, retirement_age=None, dark=False):
+    """
+    Small single-series chart of a strategy's target stock share by age
+    (one step per simulated year), with the retirement age marked — a quick
+    visual check of what a glidepath setting actually does.
+    """
+    schedule = np.asarray(schedule, dtype=float)
+    ages = np.arange(x_start, x_start + len(schedule) + 1)
+    y = 100 * np.append(schedule, schedule[-1])
+    fig = go.Figure(go.Scatter(
+        x=ages, y=y, mode="lines", line=dict(color=series_color(0, dark), width=2, shape="hv"),
+        hovertemplate="Age %{x}: %{y:.0f}% stocks<extra></extra>", showlegend=False,
+    ))
+    _add_retirement_marker(fig, retirement_age)
+    fig.update_layout(
+        height=150, margin=dict(l=10, r=10, t=10, b=10),
+        xaxis=dict(title=None, range=[ages[0], ages[-1]]),
+        yaxis=dict(title=None, range=[0, 105], tickvals=[0, 50, 100], ticktext=["0%", "50%", "100%"]),
+    )
+    return fig
+
+
+def plot_stock_share(target_schedule, stock_share_paths, x_start, retirement_age=None, dark=False):
+    """
+    Target stock share (step line) vs. the share actually held across paths
+    (median line plus 10-90% band), by age. Shows how closely the portfolio
+    followed its glidepath: drift between sales, the lag from a sell band,
+    and paths knocked off target by a crash.
+
+    stock_share_paths: one length-time+1 array per path (run_simulations'
+    diagnostics); index k is the share at the end of year k-1, plotted at
+    x_start + k. target_schedule[y] is the target during year y, drawn as a
+    step from x_start + y to x_start + y + 1.
+    """
+    target = 100 * np.asarray(target_schedule, dtype=float)
+    shares = 100 * np.array(stock_share_paths, dtype=float)
+    ages = np.arange(x_start, x_start + shares.shape[1])
+    with warnings.catch_warnings():
+        # Years where every path is already depleted are all-NaN: no share to show.
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        p10 = np.nanpercentile(shares, 10, axis=0)
+        p50 = np.nanpercentile(shares, 50, axis=0)
+        p90 = np.nanpercentile(shares, 90, axis=0)
+
+    target_color, actual_color = series_color(0, dark), series_color(1, dark)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=ages, y=p90, mode="lines", line=dict(width=0),
+                             showlegend=False, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=ages, y=p10, mode="lines", line=dict(width=0), fill="tonexty",
+                             fillcolor=_hex_to_rgba(actual_color, 0.18),
+                             name="Actually held: 10–90% of paths", hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=ages, y=p50, mode="lines", line=dict(color=actual_color, width=2),
+                             name="Actually held: median",
+                             hovertemplate="%{y:.0f}%<extra>held (median)</extra>"))
+    fig.add_trace(go.Scatter(x=np.append(ages[:len(target)], ages[len(target) - 1] + 1),
+                             y=np.append(target, target[-1]), mode="lines",
+                             line=dict(color=target_color, width=2, shape="hv"), name="Target",
+                             hovertemplate="%{y:.0f}%<extra>target</extra>"))
+    _add_retirement_marker(fig, retirement_age)
+    fig.update_layout(
+        height=260, margin=dict(l=40, r=20, t=10, b=40), hovermode="x unified",
+        xaxis=dict(title="Age", range=[ages[0], ages[-1]]),
+        yaxis=dict(title="Stocks [% of portfolio]", range=[0, 105], ticksuffix="%"),
+        legend=dict(orientation="h", y=-0.3),
+    )
+    return fig
+
+
+def plot_strategy_comparison(results, x_start, inflation_value, colors,
+                             retirement_age=None, low_pct=10):
+    """
+    Small multiples for compare_allocation_strategies() output, sharing the
+    age axis: top — wealth in today's money per strategy (median solid,
+    low_pct-th percentile dashed, same color); bottom — each strategy's
+    target stock share. One y-axis per panel, never two scales on one plot.
+
+    colors: list of hex colors, one per result, assigned by strategy identity
+    by the caller (so a strategy keeps its color when others are toggled).
+    """
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.68, 0.32],
+                        vertical_spacing=0.06,
+                        subplot_titles=(
+                            f"Portfolio in today's money — solid: median, dashed: bottom {low_pct}%",
+                            "Target stock share",
+                        ))
+    for result, color in zip(results, colors):
+        real = deflate_runs(result["runs"], inflation_value, result.get("inflation_factors"))
+        ages = np.arange(x_start, x_start + real.shape[1])
+        label = result["label"]
+        fig.add_trace(go.Scatter(
+            x=ages, y=np.percentile(real, 50, axis=0), mode="lines",
+            line=dict(color=color, width=2), name=label, legendgroup=label,
+            hovertemplate="%{y:,.0f} €<extra>" + label + " (median)</extra>",
+        ), row=1, col=1)
+        fig.add_trace(go.Scatter(
+            x=ages, y=np.percentile(real, low_pct, axis=0), mode="lines",
+            line=dict(color=color, width=1.5, dash="dash"), name=label, legendgroup=label,
+            showlegend=False,
+            hovertemplate="%{y:,.0f} €<extra>" + label + f" (bottom {low_pct}%)</extra>",
+        ), row=1, col=1)
+        schedule = 100 * np.asarray(result["schedule"], dtype=float)
+        fig.add_trace(go.Scatter(
+            x=np.append(ages[:len(schedule)], ages[len(schedule) - 1] + 1),
+            y=np.append(schedule, schedule[-1]), mode="lines",
+            line=dict(color=color, width=2, shape="hv"), name=label, legendgroup=label,
+            showlegend=False, hovertemplate="%{y:.0f}%<extra>" + label + "</extra>",
+        ), row=2, col=1)
+
+    for row in (1, 2):
+        _add_retirement_marker(fig, retirement_age, row=row, col=1)
+    fig.update_yaxes(title_text="€ (today's money)", tickformat=",.0f", rangemode="tozero", row=1, col=1)
+    fig.update_yaxes(title_text="Stocks", range=[0, 105], ticksuffix="%", row=2, col=1)
+    fig.update_xaxes(title_text="Age", row=2, col=1)
+    fig.update_layout(
+        height=640, margin=dict(l=40, r=20, t=70, b=40), hovermode="x unified",
+        legend=dict(orientation="h", y=-0.12),
     )
     return fig

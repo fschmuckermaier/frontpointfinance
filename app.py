@@ -16,13 +16,21 @@ from functions import (
     plot_allocation_sweep,
     plot_depletion_age_histogram,
     build_life_cashflow_schedule,
-    build_two_phase_allocation,
     build_gkv_gap_schedule,
+    glidepath_schedule,
+    describe_glidepath,
+    compare_allocation_strategies,
+    summarize_strategy,
+    plot_allocation_preview,
+    plot_stock_share,
+    plot_strategy_comparison,
+    series_color,
     base_life_cashflow,
     solve_gesetzliche_rente_gross,
     resolve_net_pension_streams,
     ever_depleted,
     depletion_age,
+    deflate_runs,
     GERMAN_TAX_FREE_ALLOWANCE,
     GERMAN_SOLI_RATE,
     GERMAN_TEILFREISTELLUNG_EQUITY,
@@ -32,7 +40,26 @@ from functions import (
     GUARDRAIL_MIN_MULTIPLIER,
     GUARDRAIL_MAX_MULTIPLIER,
     CRASH_MEAN_MAGNITUDE,
+    DEFAULT_CASH_REAL_RATE_STD,
+    DEFAULT_CASH_REAL_RATE_PHI,
 )
+
+# Sidebar labels for the allocation strategies (functions.ALLOCATION_STRATEGY_KINDS).
+STRATEGY_LABELS = {
+    "constant": "Keep it constant",
+    "step": "Shift once at retirement",
+    "glide": "Glide gradually before retirement",
+    "tent": "Glide down, then back up (bond tent)",
+}
+STRATEGY_KIND_BY_LABEL = {label: kind for kind, label in STRATEGY_LABELS.items()}
+
+
+def is_dark_theme():
+    """True when the viewer's Streamlit theme is dark (chart colors use the dark steps)."""
+    try:
+        return st.context.theme.type == "dark"
+    except Exception:
+        return False
 
 if "results" not in st.session_state:
     st.session_state.results = None
@@ -81,7 +108,7 @@ def scenario_key_result(res):
     if res["mode"] == "savings_goal":
         return (
             f"Save {res['yearly_invest']:,.0f} €/yr → {res['achieved_probability']*100:.1f}% chance "
-            f"of {res['target_net_worth']:,.0f} € (target {res['target_probability']}%)"
+            f"of {res['target_net_worth']:,.0f} € in today's money (target {res['target_probability']}%)"
         )
     if res["mode"] == "withdrawal_goal":
         return (
@@ -195,6 +222,11 @@ with st.expander("📂 Load a saved scenario", expanded=False):
     if uploaded_scenario is not None and st.session_state.get("_loaded_scenario_file_id") != uploaded_scenario.file_id:
         loaded_params = json.load(uploaded_scenario)
         events = loaded_params.pop("events", None)
+        # Scenarios saved before allocation strategies existed stored a
+        # single "shift at retirement" checkbox instead.
+        legacy_shift = loaded_params.pop("shift_allocation_at_retirement", None)
+        if legacy_shift is not None and "allocation_strategy" not in loaded_params:
+            loaded_params["allocation_strategy"] = STRATEGY_LABELS["step" if legacy_shift else "constant"]
         for param_key, value in loaded_params.items():
             st.session_state[param_key] = value
         if events is not None:
@@ -221,7 +253,11 @@ with st.sidebar:
         yearly_invest = st.slider("Yearly amount you save (+) or withdraw (–) [€]", -100_000, 100_000, 0, 100, key="yearly_invest")
 
     elif mode == MODE_SAVINGS_GOAL:
-        target_net_worth = st.slider("Target portfolio value [€]", 0, 5_000_000, 1_000_000, 10_000, key="target_net_worth")
+        target_net_worth = st.slider(
+            "Target portfolio value [€, today's money]", 0, 5_000_000, 1_000_000, 10_000,
+            key="target_net_worth",
+            help="In today's purchasing power — the final value is inflation-adjusted before it's compared to this target.",
+        )
         target_probability = st.slider("How confident do you want to be? [%]", 1, 99, 90, 1, key="target_probability")
         with st.expander("🎯 Solver precision (expert)", expanded=False):
             st.caption(
@@ -390,28 +426,66 @@ with st.sidebar:
                     st.rerun()
 
     st.divider()
-    asset_allocation = st.slider("Stocks vs. bonds — % in stocks", 0, 100, 100, 1, key="asset_allocation")
+    asset_allocation = st.slider(
+        "Stocks vs. bonds — % in stocks", 0, 100, 100, 1, key="asset_allocation",
+        help="In the full life simulation this is the mix while working, if you let it change over time below.",
+    )
 
+    # glidepath: the allocation strategy spec (see functions.glidepath_schedule),
+    # or None for a constant mix — the only option outside the life simulation,
+    # since every strategy is anchored on a retirement age.
+    glidepath = None
     if mode == MODE_LIFE:
-        shift_allocation_at_retirement = st.checkbox(
-            "Shift to a different mix at retirement?", value=False,
-            key="shift_allocation_at_retirement",
+        strategy_kind = STRATEGY_KIND_BY_LABEL[st.selectbox(
+            "How should the mix change over time?", list(STRATEGY_LABELS.values()),
+            key="allocation_strategy",
             help=(
-                "De-risks in one step at retirement: the overweight sleeve is "
-                "sold (realizing gains and paying tax) to buy the underweight "
-                "one, then the new mix is held — not a continuous year-by-year "
-                "glide."
+                "De-risking moves money from stocks into fixed income around retirement, "
+                "to soften a crash right when withdrawals start. Selling realizes gains "
+                "and pays tax, so it isn't free; a gradual glide finishes in your last "
+                "working year, before the pre-Rente gap when realized gains would raise "
+                "your freiwillige-GKV premium. A bond tent de-risks into retirement and "
+                "then rises back toward stocks, e.g. once the Rente covers most spending."
             ),
-        )
-        if shift_allocation_at_retirement:
+        )]
+        if strategy_kind != "constant":
             retirement_stock_alloc = st.slider(
-                "Stock allocation from retirement onward [%]", 0, 100, 100, 1,
-                key="retirement_stock_alloc",
+                "Stock allocation at retirement [%]", 0, 100, 60, 1, key="retirement_stock_alloc",
             )
-        else:
-            retirement_stock_alloc = None
-    else:
-        retirement_stock_alloc = None
+            glidepath = {"kind": strategy_kind, "start": asset_allocation, "at_retirement": retirement_stock_alloc}
+        if strategy_kind in ("glide", "tent"):
+            glidepath["years_before"] = st.slider(
+                "Start shifting how many years before retirement?", 1, 20, 10, 1, key="glide_years_before",
+                help="Moves in equal yearly steps, reaching the retirement mix in your last working year.",
+            )
+        if strategy_kind == "tent":
+            glidepath["end"] = st.slider("...then back up to [% stocks]", 0, 100, 100, 1, key="tent_end_alloc")
+            tent_min_age = min(pension_age_lower_bound + 1, plan_until_age)
+            if tent_min_age < plan_until_age:
+                tent_default_age = (
+                    gesetzliche_rente_age if gesetzliche_rente_age >= tent_min_age
+                    else min(tent_min_age + 9, plan_until_age)
+                )
+                glidepath["end_age"] = st.slider(
+                    "...by age", tent_min_age, plan_until_age, tent_default_age, 1, key="tent_end_age",
+                    help="Defaults to your gesetzliche Rente start: once it covers part of your "
+                         "spending, the portfolio has to fund less and can take more risk again.",
+                )
+            else:
+                glidepath["end_age"] = plan_until_age
+
+        if glidepath is not None:
+            if retirement_mode == "Set manually":
+                st.plotly_chart(
+                    plot_allocation_preview(
+                        glidepath_schedule(glidepath, time, retirement_age - current_age, current_age),
+                        current_age, retirement_age, dark=is_dark_theme(),
+                    ),
+                    use_container_width=True, config={"displayModeBar": False},
+                )
+                st.caption(f"Target stock share by age — {describe_glidepath(glidepath)}.")
+            else:
+                st.caption(f"{describe_glidepath(glidepath)} — anchored on the solved retirement age.")
 
     with st.expander("⚙️ Advanced: returns, costs & inflation", expanded=False):
         inflation_value = st.slider("Expected inflation [%/yr]", 0.0, 10.0, 2.0, 0.1, key="inflation_value")
@@ -448,7 +522,8 @@ with st.sidebar:
                     "amount no matter what. If this year's spending would exceed the band "
                     "below relative to the *current* portfolio value, spending is cut by the "
                     "adjustment %; if it's comfortably under, spending is raised back up (never "
-                    "beyond 150% of the original plan, never cut below 50% of it). Pensions and "
+                    f"beyond {GUARDRAIL_MAX_MULTIPLIER:.0%} of the original plan, never cut below "
+                    f"{GUARDRAIL_MIN_MULTIPLIER:.0%} of it). Pensions and "
                     "one-off events aren't touched — only the discretionary spending line is."
                 ),
             )
@@ -481,13 +556,53 @@ with st.sidebar:
 
         st.markdown("**Bonds / fixed income**")
         st.caption("Default values for DBX0AN")
-        average_annual_return_fi = st.slider("Expected average annual return [%]", 0.0, 5.0, 2.0, 0.1, key="average_annual_return_fi")
-        std_on_return_fi = st.slider("Volatility (return std. dev.) [%]", 0.0, 1.0, 0.2, 0.1, key="std_on_return_fi")
+        average_annual_return_fi = st.slider(
+            "Expected average annual return [%]", 0.0, 5.0, 2.0, 0.1, key="average_annual_return_fi",
+            help="The long-run average yield. With the yield following inflation (below), "
+                 "individual years and decades can sit well above or below it.",
+        )
+        std_on_return_fi = st.slider(
+            "Volatility (return std. dev.) [%]", 0.0, 1.0, 0.2, 0.1, key="std_on_return_fi",
+            help="Extra year-to-year noise on top of the yield.",
+        )
         ter_fi = st.slider("Fund fee (TER) [%]", 0.0, 1.0, 0.1, 0.05, key="ter_fi")
+        cash_rate_linked = st.checkbox(
+            "Let the yield follow inflation, like a real money-market fund", True, key="cash_rate_linked",
+            help=(
+                "A money-market fund earns roughly the ECB rate, which reacts to inflation "
+                "with a lag and can stay low or high for years. On: each simulated path gets "
+                "its own yield — last year's inflation plus a slowly drifting real rate — so "
+                "cash partly keeps up after an inflation spike (like 2023) but can also earn "
+                "~0% for years (like 2015–2021). Off: a fixed yield every year, whatever "
+                "inflation does."
+            ),
+        )
+        if cash_rate_linked:
+            cash_real_rate_std = st.slider(
+                "Real-rate drift per year [pp]", 0.0, 2.0, DEFAULT_CASH_REAL_RATE_STD, 0.05,
+                key="cash_real_rate_std",
+                help="How much the yield's gap over inflation can move in one year.",
+            )
+            cash_real_rate_phi = st.slider(
+                "How long rate regimes last (0 = no memory, close to 1 = for decades)", 0.0, 0.95,
+                DEFAULT_CASH_REAL_RATE_PHI, 0.05, key="cash_real_rate_phi",
+            )
+        else:
+            cash_real_rate_std, cash_real_rate_phi = DEFAULT_CASH_REAL_RATE_STD, DEFAULT_CASH_REAL_RATE_PHI
 
         st.markdown("**Rebalancing & crashes**")
         rebalance = st.checkbox("Rebalance", True, key="rebalance")
         rebalance_threshold = st.slider("...via savings/withdrawals if allocation is off more than [%]", 0, 15, 5, 1, key="rebalance_threshold")
+        sell_rebalance_band = st.slider(
+            "...and by selling if it's off by more than [%]", 2, 30, 10, 1, key="sell_rebalance_band",
+            help=(
+                "Selling realizes gains and pays tax, so it only happens once the mix is this "
+                "far from its target — after a big market move, or once a gradual glide has "
+                "built up enough of a gap. Savings and withdrawals steer toward the target "
+                "for free in between."
+            ),
+            disabled=not rebalance,
+        )
         crash = st.checkbox("Include random market crashes?", True, key="crash")
         crash_prob = st.slider("Crash probability per year [%]", 1, 10, 3, 1, key="crash_prob", help="A crash year samples a one-year loss between -20% and -50%.")
         if crash:
@@ -589,6 +704,10 @@ shared_kwargs = dict(
     ter_fi=ter_fi,
     crash=crash,
     crash_prob=crash_prob,
+    cash_rate_linked=cash_rate_linked,
+    cash_real_rate_std=cash_real_rate_std,
+    cash_real_rate_phi=cash_real_rate_phi,
+    sell_rebalance_band=sell_rebalance_band,
 )
 
 # ---- Run simulation / solve button ----
@@ -605,11 +724,16 @@ if run_clicked:
     def update_progress(p):
         progress.progress(p)
 
+    # run_kwargs: everything beyond shared_kwargs that defines the model behind
+    # the main result (cashflows, GKV gap, guardrail, stochastic inflation, ...).
+    # Stored with the result so the allocation sweep re-runs the exact same
+    # model at every allocation instead of a stripped-down version of it.
     if mode == MODE_MANUAL:
+        run_kwargs = dict(yearly_invest=yearly_invest)
         runs, comp_run, capital_run, inflation_factors, _ = run_simulations(
             n=n,
-            yearly_invest=yearly_invest,
             progress_callback=update_progress,
+            **run_kwargs,
             **shared_kwargs,
         )
         progress.progress(1.0)
@@ -645,9 +769,10 @@ if run_clicked:
         # Reuse the solver's own converged batch for the chart (n=1 just to get the
         # deterministic baselines), so the plotted percentiles always agree with the
         # probability quoted above instead of a differently-sampled fresh batch.
+        run_kwargs = dict(yearly_invest=solved_savings)
         _, comp_run, capital_run, _, _ = run_simulations(
             n=1,
-            yearly_invest=solved_savings,
+            **run_kwargs,
             **shared_kwargs,
         )
 
@@ -686,9 +811,10 @@ if run_clicked:
         # Reuse the solver's own converged batch for the chart (n=1 just to get the
         # deterministic baselines), so the plotted percentiles always agree with the
         # probability quoted above instead of a differently-sampled fresh batch.
+        run_kwargs = dict(yearly_invest=-solved_withdrawal)
         _, comp_run, capital_run, _, _ = run_simulations(
             n=1,
-            yearly_invest=-solved_withdrawal,
+            **run_kwargs,
             **shared_kwargs,
         )
 
@@ -727,7 +853,7 @@ if run_clicked:
                 tax=tax,
                 tax_free_allowance=tax_free_allowance,
                 asset_allocation=asset_allocation,
-                retirement_stock_alloc=retirement_stock_alloc,
+                glidepath=glidepath,
                 rebalance=rebalance,
                 rebalance_threshold=rebalance_threshold,
                 pdf=pdf,
@@ -740,6 +866,10 @@ if run_clicked:
                 ter_fi=ter_fi,
                 crash=crash,
                 crash_prob=crash_prob,
+                cash_rate_linked=cash_rate_linked,
+                cash_real_rate_std=cash_real_rate_std,
+                cash_real_rate_phi=cash_real_rate_phi,
+                sell_rebalance_band=sell_rebalance_band,
                 model_gkv_gap=model_gkv_gap,
                 gkv_zusatzbeitrag=gkv_zusatzbeitrag,
                 childless=gkv_childless,
@@ -794,15 +924,11 @@ if run_clicked:
             events=life_events,
         )
 
-        # retirement_stock_alloc is None unless the "Shift to a different mix
-        # at retirement?" checkbox is on, in which case this builds the
-        # two-phase schedule around the now-fixed retirement_age.
+        # glidepath is None for a constant mix; otherwise its per-year target
+        # is built around the now-fixed retirement_age.
         allocation_schedule = (
-            build_two_phase_allocation(
-                time, retirement_age - current_age,
-                0.01 * asset_allocation, 0.01 * retirement_stock_alloc,
-            )
-            if retirement_stock_alloc is not None else None
+            glidepath_schedule(glidepath, time, retirement_age - current_age, current_age)
+            if glidepath is not None else None
         )
 
         # Gap phase: retired but gesetzliche Rente hasn't started yet — empty
@@ -812,6 +938,16 @@ if run_clicked:
                 time, retirement_age - current_age, gesetzliche_rente_age - current_age,
             )
             if model_gkv_gap else None
+        )
+
+        # The allocation schedule is kept out of run_kwargs: the sweep rebuilds
+        # it per tested allocation (see the Allocation Sensitivity section).
+        run_kwargs = dict(
+            yearly_invest=0,
+            cashflow_schedule=schedule,
+            gkv_gap_schedule=gkv_gap_schedule,
+            gkv_zusatzbeitrag=gkv_zusatzbeitrag,
+            childless=gkv_childless,
         )
 
         if life_solving_retirement:
@@ -824,16 +960,13 @@ if run_clicked:
             # (see the Advanced-panel caption shown in this mode).
             _, comp_run, capital_run, _, _ = run_simulations(
                 n=1,
-                yearly_invest=0,
-                cashflow_schedule=schedule,
                 allocation_schedule=allocation_schedule,
-                gkv_gap_schedule=gkv_gap_schedule,
-                gkv_zusatzbeitrag=gkv_zusatzbeitrag,
-                childless=gkv_childless,
+                **run_kwargs,
                 **shared_kwargs,
             )
             inflation_factors = None
             spending_multiplier_paths = None
+            stock_share_paths = None  # the solver doesn't record them
         else:
             # Ingredients to rebuild the schedule fresh per path from that
             # path's own realized inflation, when stochastic_inflation is on
@@ -860,14 +993,7 @@ if run_clicked:
             else:
                 guardrail_base_schedule, guardrail_pension_schedule = None, None
 
-            runs, comp_run, capital_run, inflation_factors, spending_multiplier_paths = run_simulations(
-                n=n,
-                yearly_invest=0,
-                cashflow_schedule=schedule,
-                allocation_schedule=allocation_schedule,
-                gkv_gap_schedule=gkv_gap_schedule,
-                gkv_zusatzbeitrag=gkv_zusatzbeitrag,
-                childless=gkv_childless,
+            run_kwargs.update(
                 stochastic_inflation=stochastic_inflation,
                 inflation_std=inflation_std,
                 inflation_phi=inflation_phi,
@@ -876,9 +1002,17 @@ if run_clicked:
                 guardrail_pension_schedule=guardrail_pension_schedule,
                 guardrail_band_pct=guardrail_band_pct,
                 guardrail_adjust_pct=guardrail_adjust_pct,
+            )
+            run_diagnostics = {}
+            runs, comp_run, capital_run, inflation_factors, spending_multiplier_paths = run_simulations(
+                n=n,
+                allocation_schedule=allocation_schedule,
+                diagnostics=run_diagnostics,
                 progress_callback=update_progress,
+                **run_kwargs,
                 **shared_kwargs,
             )
+            stock_share_paths = run_diagnostics["stock_share_paths"]
             progress.progress(1.0)
 
         st.session_state.results = {
@@ -906,7 +1040,12 @@ if run_clicked:
             "life_events": life_events,
             "life_events_list": list(st.session_state.life_events_list),
             "asset_allocation": asset_allocation,
-            "retirement_stock_alloc": retirement_stock_alloc,
+            "glidepath": glidepath,
+            "allocation_schedule": (
+                allocation_schedule if allocation_schedule is not None
+                else np.full(time, 0.01 * asset_allocation)
+            ),
+            "stock_share_paths": stock_share_paths,
             "model_gkv_gap": model_gkv_gap and retirement_age < gesetzliche_rente_age,
             "stochastic_inflation": stochastic_inflation and not life_solving_retirement,
             "guardrail_enabled": guardrail_enabled and not life_solving_retirement,
@@ -923,6 +1062,11 @@ if run_clicked:
     # them — like the allocation sweep below — stay consistent with what's
     # actually on screen instead of drifting from it.
     st.session_state.results["shared_kwargs"] = shared_kwargs
+    st.session_state.results["run_kwargs"] = run_kwargs
+    # A sweep, comparison or PDF from the previous result no longer describes this one.
+    st.session_state.sweep_results = None
+    st.session_state.compare_results = None
+    st.session_state.pdf_export = None
 
 if st.session_state.results is not None:
     res = st.session_state.results
@@ -934,9 +1078,9 @@ if st.session_state.results is not None:
         )
     elif res["mode"] == "savings_goal":
         st.success(
-            f"Required yearly savings: **{res['yearly_invest']:,.0f} €** to reach "
-            f"**{res['target_net_worth']:,.0f} €** with **{res['achieved_probability']*100:.1f}%** "
-            f"probability (target was {res['target_probability']}%)."
+            f"Required yearly savings: **{res['yearly_invest']:,.0f} €** (today's money, rising "
+            f"with inflation) to reach **{res['target_net_worth']:,.0f} € in today's money** with "
+            f"**{res['achieved_probability']*100:.1f}%** probability (target was {res['target_probability']}%)."
         )
     elif res["mode"] == "withdrawal_goal":
         st.success(
@@ -957,11 +1101,8 @@ if st.session_state.results is not None:
                 f"{res['betriebliche_rente_gross']:,.0f} € gross) from age {res['betriebliche_rente_age']}"
             )
         pension_text = " and ".join(pension_bits) if pension_bits else "no pension income"
-        if res.get("retirement_stock_alloc") is not None:
-            allocation_text = (
-                f" Stock allocation shifts from {res['asset_allocation']:.0f}% to "
-                f"{res['retirement_stock_alloc']:.0f}% at retirement."
-            )
+        if res.get("glidepath") is not None:
+            allocation_text = f" Allocation: {describe_glidepath(res['glidepath'])}."
         else:
             allocation_text = ""
         if res.get("model_gkv_gap"):
@@ -994,8 +1135,30 @@ if st.session_state.results is not None:
                 f"{allocation_text}"
             )
 
-    final_values = np.array([r[-1] for r in res["runs"]])
-    worst_case, typical_case, best_case = np.percentile(final_values, [10, 50, 90])
+    # x_start/x_label drive every age-or-year display below: a life-mode plan
+    # has a real age to anchor to, the other modes don't, so they fall back to
+    # a plain year-count from now.
+    if res["mode"] == "life":
+        x_start, x_label = res["current_age"], "Age"
+    else:
+        x_start, x_label = 0, "Year"
+
+    # One toggle drives the headline tiles, the chart and the sweep, so they
+    # never silently disagree on units. Deflation uses the inflation rate the
+    # result was simulated with (frozen in shared_kwargs), not the live slider.
+    show_real = st.checkbox(
+        "Show results in today's money (inflation-adjusted)", value=False, key="show_real",
+    )
+    result_inflation = res["shared_kwargs"]["inflation_value"]
+    nominal_finals = np.array([r[-1] for r in res["runs"]], dtype=float)
+    real_finals = deflate_runs(res["runs"], result_inflation, res.get("inflation_factors"))[:, -1]
+    if show_real:
+        shown_finals, other_finals, unit_text, other_unit_text = real_finals, nominal_finals, "today's money", "nominal"
+    else:
+        shown_finals, other_finals, unit_text, other_unit_text = nominal_finals, real_finals, "nominal", "today's money"
+    worst_case, typical_case, best_case = np.percentile(shown_finals, [10, 50, 90])
+    other_worst, other_typical, other_best = np.percentile(other_finals, [10, 50, 90])
+
     risk_of_running_out = np.mean(ever_depleted(res["runs"])) * 100
     if risk_of_running_out < 5:
         risk_badge = "🟢 Low"
@@ -1004,19 +1167,15 @@ if st.session_state.results is not None:
     else:
         risk_badge = "🔴 High"
 
+    st.caption(
+        f"Portfolio value at the end of the plan ({x_label.lower()} {x_start + res['time']}), "
+        f"**{unit_text}**. Hover a value for its {other_unit_text} equivalent."
+    )
     metric_cols = st.columns(4)
-    metric_cols[0].metric("Worst case (bottom 10%)", f"{worst_case:,.0f} €")
-    metric_cols[1].metric("Typical outcome (median)", f"{typical_case:,.0f} €")
-    metric_cols[2].metric("Best case (top 10%)", f"{best_case:,.0f} €")
+    metric_cols[0].metric("Worst case (bottom 10%)", f"{worst_case:,.0f} €", help=f"≈ {other_worst:,.0f} € {other_unit_text}")
+    metric_cols[1].metric("Typical outcome (median)", f"{typical_case:,.0f} €", help=f"≈ {other_typical:,.0f} € {other_unit_text}")
+    metric_cols[2].metric("Best case (top 10%)", f"{best_case:,.0f} €", help=f"≈ {other_best:,.0f} € {other_unit_text}")
     metric_cols[3].metric("Chance you run out of money", f"{risk_of_running_out:.1f}%", delta=risk_badge, delta_color="off")
-
-    # x_start/x_label drive every age-or-year display below: a life-mode plan
-    # has a real age to anchor to, the other modes don't, so they fall back to
-    # a plain year-count from now.
-    if res["mode"] == "life":
-        x_start, x_label = res["current_age"], "Age"
-    else:
-        x_start, x_label = 0, "Year"
 
     # --- Depletion-age reporting ---
     # A fixed-horizon bankruptcy probability alone conflates a near-miss
@@ -1073,10 +1232,6 @@ if st.session_state.results is not None:
             1
         )
 
-    show_real = st.checkbox(
-        "Show chart in today's money (inflation-adjusted)", value=False, key="show_real",
-    )
-
     fig = plot_simulations(
         selected_x,
         res["runs"],
@@ -1085,13 +1240,34 @@ if st.session_state.results is not None:
         x_start,
         res["time"],
         res["starting_capital"],
-        inflation_value,
+        result_inflation,
         x_label=x_label,
         inflation_factors=res.get("inflation_factors"),
         show_real=show_real,
     )
 
     st.plotly_chart(fig, use_container_width=True)
+
+    # How closely the portfolio actually followed its target mix — only
+    # interesting once the plan holds some fixed income at some point.
+    if (
+        res["mode"] == "life"
+        and res.get("stock_share_paths") is not None
+        and np.min(res["allocation_schedule"]) < 1.0
+    ):
+        with st.expander("📊 Stock share over time: target vs. actually held", expanded=res.get("glidepath") is not None):
+            st.caption(
+                "Markets push the mix off target between sales; savings and withdrawals steer it "
+                "back for free, and a sale only happens once it's off by more than the sell band "
+                "(Advanced → Rebalancing). The shaded band covers 10–90% of simulated paths."
+            )
+            st.plotly_chart(
+                plot_stock_share(
+                    res["allocation_schedule"], res["stock_share_paths"], res["current_age"],
+                    retirement_age=res["retirement_age"], dark=is_dark_theme(),
+                ),
+                use_container_width=True,
+            )
 
     st.subheader("Save & Compare Scenarios")
 
@@ -1104,16 +1280,17 @@ if st.session_state.results is not None:
         )
     with col_save:
         if st.button("💾 Save this scenario"):
-            finals = np.array([r[-1] for r in res["runs"]])
+            # Today's money, so scenarios with different horizons or
+            # inflation assumptions stay comparable side by side.
             st.session_state.saved_scenarios.append({
                 "Name": scenario_name,
                 "Mode": res["mode"],
                 "Key result": scenario_key_result(res),
                 "Starting capital": f"{res['starting_capital']:,.0f} €",
                 "Horizon": f"{res['time']} yrs",
-                "Median final": f"{np.median(finals):,.0f} €",
-                "P10 final": f"{np.percentile(finals, 10):,.0f} €",
-                "P90 final": f"{np.percentile(finals, 90):,.0f} €",
+                "Median final (today's €)": f"{np.median(real_finals):,.0f} €",
+                "P10 final (today's €)": f"{np.percentile(real_finals, 10):,.0f} €",
+                "P90 final (today's €)": f"{np.percentile(real_finals, 90):,.0f} €",
                 "Bankruptcy %": f"{np.mean(ever_depleted(res['runs'])) * 100:.1f}%",
             })
 
@@ -1140,59 +1317,226 @@ if st.session_state.results is not None:
     with st.expander("Sweep settings (advanced)", expanded=False):
         sweep_n = st.slider("Simulations per allocation point", 50, 2000, 300, 50, key="sweep_n")
 
+    # A plan whose mix changes over time has two allocations (while working,
+    # at retirement) — let the user pick which one to vary; the rest of the
+    # strategy (glide length, tent) stays exactly as in the result.
+    result_glidepath = res.get("glidepath") if res["mode"] == "life" else None
+    if result_glidepath is not None:
+        sweep_phase = st.radio(
+            "Which allocation to vary",
+            ["While working", "At retirement"],
+            horizontal=True, key="sweep_phase",
+            help="Your plan changes its stock share over time. The sweep varies one of its two "
+                 "levels and keeps everything else about the strategy as in the result above.",
+        )
+    else:
+        sweep_phase = None
+
     if st.button("🔍 Analyze allocation sensitivity"):
         sweep_progress = st.progress(0)
 
         def update_sweep_progress(p):
             sweep_progress.progress(p)
 
-        current_allocation = res["shared_kwargs"]["asset_allocation"]
+        # Same model as the main result: shared parameters + the stored
+        # run_kwargs (cashflow schedule, GKV gap, guardrail, stochastic
+        # inflation, ...). Only the allocation changes from point to point.
         sweep_kwargs = {k: v for k, v in res["shared_kwargs"].items() if k != "asset_allocation"}
+        sweep_kwargs.update(res["run_kwargs"])
 
-        if res["mode"] == "life":
-            sweep_schedule = build_life_cashflow_schedule(
-                time=res["time"],
-                inflation_value=sweep_kwargs["inflation_value"],
-                retirement_year=res["retirement_age"] - res["current_age"],
-                accumulation_savings=res["accumulation_savings"],
-                retirement_spending=res["retirement_spending"],
-                gesetzliche_rente=res["gesetzliche_rente"],
-                gesetzliche_rente_start_year=res["gesetzliche_rente_age"] - res["current_age"],
-                betriebliche_rente=res["betriebliche_rente"],
-                betriebliche_rente_start_year=res["betriebliche_rente_age"] - res["current_age"],
-                events=res["life_events"],
+        current_allocation = res["shared_kwargs"]["asset_allocation"]
+        sweep_x_label = "Stock allocation [%]"
+        allocation_schedule_fn = None
+        if result_glidepath is not None:
+            sweep_retirement_year = res["retirement_age"] - res["current_age"]
+            varied_key = "start" if sweep_phase == "While working" else "at_retirement"
+            current_allocation = result_glidepath[varied_key]
+            sweep_x_label = (
+                "Stock allocation while working [%]" if varied_key == "start"
+                else "Stock allocation at retirement [%]"
             )
-            sweep_kwargs["yearly_invest"] = 0
-            sweep_kwargs["cashflow_schedule"] = sweep_schedule
-        else:
-            sweep_kwargs["yearly_invest"] = res["yearly_invest"]
+
+            def allocation_schedule_fn(alloc):
+                return glidepath_schedule(
+                    {**result_glidepath, varied_key: alloc},
+                    res["time"], sweep_retirement_year, res["current_age"],
+                )
 
         alloc_results = sweep_allocation(
             allocations=list(range(0, 101, 10)),
             n=sweep_n,
             progress_callback=update_sweep_progress,
+            allocation_schedule_fn=allocation_schedule_fn,
             **sweep_kwargs,
         )
         sweep_progress.progress(1.0)
 
+        # Raw results (not a rendered figure) are cached, so the chart below
+        # follows the today's-money toggle without re-running the sweep.
+        st.session_state.sweep_results = {
+            "alloc_results": alloc_results,
+            "current_allocation": current_allocation,
+            "x_label": sweep_x_label,
+        }
+
+    sweep_results = st.session_state.get("sweep_results")
+    if sweep_results is not None:
         if res["mode"] == "manual":
             goal_metric_fn, goal_metric_label = None, None
         elif res["mode"] == "savings_goal":
             target = res["target_net_worth"]
+            target_deflator = (1 + 0.01 * result_inflation) ** res["time"]  # target is in today's money
+
             def goal_metric_fn(runs):
-                return float(np.mean(np.array([r[-1] for r in runs]) >= target)) * 100
+                finals = np.array([r[-1] for r in runs]) / target_deflator
+                return float(np.mean(finals >= target)) * 100
             goal_metric_label = "Chance of reaching target [%]"
         else:  # withdrawal_goal or life
             def goal_metric_fn(runs):
                 return float(np.mean(~ever_depleted(runs))) * 100
             goal_metric_label = "Chance of never depleting the portfolio [%]"
 
-        st.session_state.sweep_fig = plot_allocation_sweep(
-            alloc_results, current_allocation, goal_metric_fn, goal_metric_label
+        if show_real:
+            def sweep_value_transform(runs, factors):
+                return deflate_runs(runs, result_inflation, factors)[:, -1]
+            sweep_value_label = "Final portfolio value [€, today's money]"
+        else:
+            sweep_value_transform = None
+            sweep_value_label = "Final portfolio value [€, nominal]"
+
+        st.plotly_chart(
+            plot_allocation_sweep(
+                sweep_results["alloc_results"], sweep_results["current_allocation"],
+                goal_metric_fn, goal_metric_label,
+                x_label=sweep_results["x_label"],
+                value_transform=sweep_value_transform,
+                value_label=sweep_value_label,
+            ),
+            use_container_width=True,
         )
 
-    if st.session_state.get("sweep_fig") is not None:
-        st.plotly_chart(st.session_state.sweep_fig, use_container_width=True)
+    # --- Compare allocation strategies (life mode) ---
+    if res["mode"] == "life":
+        st.subheader("Compare Allocation Strategies")
+        st.caption(
+            "Runs your plan under different ways of moving between stocks and fixed income, on "
+            "the same simulated markets, so the differences come from the strategy alone. "
+            "Everything else — savings, spending, pensions, taxes, guardrail — stays as in the "
+            "result above. Money is shown in today's money."
+        )
+
+        compare_start = res["asset_allocation"]
+        compare_retirement_age = res["retirement_age"]
+        compare_plan_end = res["current_age"] + res["time"]
+        with st.expander("Comparison settings", expanded=False):
+            compare_derisked = st.slider(
+                "De-risked stock share for the alternatives [%]", 0, 100,
+                int(result_glidepath["at_retirement"]) if result_glidepath is not None else 60, 5,
+                key="compare_derisked",
+            )
+            compare_glide_years = st.slider(
+                "Glide length for the alternatives [years before retirement]", 1, 20,
+                int(result_glidepath.get("years_before", 10)) if result_glidepath is not None else 10, 1,
+                key="compare_glide_years",
+            )
+            compare_n = st.slider("Simulations per strategy", 100, 2000, 300, 100, key="compare_n")
+        compare_tent_age = (
+            res["gesetzliche_rente_age"] if res["gesetzliche_rente_age"] > compare_retirement_age
+            else min(compare_retirement_age + 10, compare_plan_end)
+        )
+
+        # (key, label, spec). The key fixes each strategy's color, so colors
+        # stay put when strategies are toggled.
+        compare_candidates = [
+            ("plan", "Your plan", result_glidepath or {"kind": "constant", "start": compare_start}),
+            ("constant_start", f"Constant {compare_start}%", {"kind": "constant", "start": compare_start}),
+            ("constant_derisked", f"Constant {compare_derisked}%", {"kind": "constant", "start": compare_derisked}),
+            ("step", f"Shift {compare_start}→{compare_derisked}% at retirement",
+             {"kind": "step", "start": compare_start, "at_retirement": compare_derisked}),
+            ("glide", f"Glide {compare_start}→{compare_derisked}% over {compare_glide_years} yrs",
+             {"kind": "glide", "start": compare_start, "at_retirement": compare_derisked,
+              "years_before": compare_glide_years}),
+            ("tent", f"Tent {compare_start}→{compare_derisked}→{compare_start}% by {compare_tent_age}",
+             {"kind": "tent", "start": compare_start, "at_retirement": compare_derisked,
+              "years_before": compare_glide_years, "end": compare_start, "end_age": compare_tent_age}),
+        ]
+        compare_slot = {key: slot for slot, (key, _, _) in enumerate(compare_candidates)}
+        compare_retirement_year = compare_retirement_age - res["current_age"]
+
+        # Drop alternatives that are the same schedule as one already listed
+        # (e.g. "Constant 100%" when your plan is constant 100%).
+        unique_candidates, seen_schedules = [], []
+        for key, label, spec in compare_candidates:
+            schedule = glidepath_schedule(spec, res["time"], compare_retirement_year, res["current_age"])
+            if any(np.allclose(schedule, s) for s in seen_schedules):
+                continue
+            seen_schedules.append(schedule)
+            unique_candidates.append((key, label, spec, schedule))
+
+        alternative_labels = [label for key, label, _, _ in unique_candidates if key != "plan"]
+        chosen_labels = st.multiselect(
+            "Compare your plan against", alternative_labels, default=alternative_labels,
+            key="compare_choices",
+        )
+
+        if st.button("⚖️ Compare strategies"):
+            compare_progress = st.progress(0)
+            selected = [c for c in unique_candidates if c[0] == "plan" or c[1] in chosen_labels]
+            compare_kwargs = {k: v for k, v in res["shared_kwargs"].items() if k != "asset_allocation"}
+            compare_kwargs.update(res["run_kwargs"])
+            comparison = compare_allocation_strategies(
+                [(label, schedule) for _, label, _, schedule in selected],
+                n=compare_n, progress_callback=compare_progress.progress, **compare_kwargs,
+            )
+            compare_progress.progress(1.0)
+            st.session_state.compare_results = {
+                "results": comparison,
+                "keys": [key for key, _, _, _ in selected],
+                "specs": [spec for _, _, spec, _ in selected],
+                "n": compare_n,
+            }
+
+        compare_state = st.session_state.get("compare_results")
+        if compare_state is not None:
+            rows = []
+            for result, spec in zip(compare_state["results"], compare_state["specs"]):
+                summary = summarize_strategy(
+                    result, compare_retirement_year, res["current_age"], result_inflation,
+                )
+                row = {
+                    "Strategy": result["label"],
+                    "Never runs out": f"{summary['p_never_depleted']:.1%}",
+                    f"At retirement ({compare_retirement_age}): bottom 10% / median":
+                        f"{summary['wealth_at_retirement_p10']:,.0f} € / {summary['wealth_at_retirement_p50']:,.0f} €",
+                    f"Left at {compare_plan_end}: bottom 10% / median":
+                        f"{summary['end_value_p10']:,.0f} € / {summary['end_value_p50']:,.0f} €",
+                }
+                if "spending_p10" in summary:
+                    row["Spending, worst 10% of paths"] = f"{summary['spending_p10']:.0%} of plan"
+                row["Typical age money runs out"] = (
+                    f"{summary['median_depletion_age']:.0f}"
+                    if not np.isnan(summary["median_depletion_age"]) else "—"
+                )
+                row["What it does"] = describe_glidepath(spec)
+                rows.append(row)
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            st.caption(
+                "How to read it: a higher *never runs out* share and a higher *bottom 10%* mean a "
+                "safer plan; a higher *median* means more upside. Shifting into fixed income "
+                "usually buys downside protection at the cost of the median — and tends to pay "
+                "off only when the plan is already well funded. With "
+                f"{compare_state['n']} simulations per strategy, treat differences of a couple "
+                "of percentage points as noise."
+            )
+            dark = is_dark_theme()
+            st.plotly_chart(
+                plot_strategy_comparison(
+                    compare_state["results"], res["current_age"], result_inflation,
+                    colors=[series_color(compare_slot[key], dark) for key in compare_state["keys"]],
+                    retirement_age=compare_retirement_age,
+                ),
+                use_container_width=True,
+            )
 
     st.subheader("Export")
 
@@ -1206,11 +1550,8 @@ if st.session_state.results is not None:
             f"({res['betriebliche_rente_gross']:,.0f} € gross) from age {res['betriebliche_rente_age']}\n"
             f"Retirement age: {res['retirement_age']}"
         )
-        if res.get("retirement_stock_alloc") is not None:
-            cashflow_lines += (
-                f"\nStock allocation shifts to {res['retirement_stock_alloc']:.0f}% at retirement "
-                f"(was {res['asset_allocation']:.0f}%)"
-            )
+        if res.get("glidepath") is not None:
+            cashflow_lines += f"\nAllocation: {describe_glidepath(res['glidepath'])}"
         events_text = format_life_events(res["life_events_list"])
         if events_text:
             cashflow_lines += f"\nEvents:\n{events_text}"
@@ -1222,12 +1563,18 @@ if st.session_state.results is not None:
         f"Starting capital: {starting_capital:,.0f} €\n"
         f"{cashflow_lines}\n"
         f"Inflation: {inflation_value}% | Tax: {tax}% | Tax-free allowance: {tax_free_allowance:,.0f} €/yr\n\n"
-        f"Stock allocation: {asset_allocation}% | Rebalance: {rebalance} (threshold {rebalance_threshold}%)\n"
+        f"Stock allocation: {asset_allocation}% | Rebalance: {rebalance} (via cashflows beyond "
+        f"{rebalance_threshold}%, by selling beyond {sell_rebalance_band}%)\n"
         f"PDF: {pdf} | Avg return: {average_annual_return}% | Std dev: {std_on_return}% | "
         f"TER: {ter}% | Dividend: {dividend}%\n\n"
         f"Fixed income: {100-asset_allocation}% | Avg return: {average_annual_return_fi}% | "
         f"Std dev: {std_on_return_fi}% | TER: {ter_fi}%\n"
-        f"Crash enabled: {crash} | Crash probability: {crash_prob}%"
+        + (
+            f"Fixed-income yield follows inflation (real-rate drift {cash_real_rate_std}pp/yr, "
+            f"persistence {cash_real_rate_phi})\n"
+            if cash_rate_linked else "Fixed-income yield: constant\n"
+        )
+        + f"Crash enabled: {crash} | Crash probability: {crash_prob}%"
     )
 
     if st.button("📄 Prepare PDF export"):
@@ -1264,6 +1611,10 @@ if st.session_state.results is not None:
         "ter_fi": ter_fi,
         "crash": crash,
         "crash_prob": crash_prob,
+        "cash_rate_linked": cash_rate_linked,
+        "cash_real_rate_std": cash_real_rate_std,
+        "cash_real_rate_phi": cash_real_rate_phi,
+        "sell_rebalance_band": sell_rebalance_band,
     }
     if mode == MODE_MANUAL:
         scenario_params["time"] = time
@@ -1297,9 +1648,15 @@ if st.session_state.results is not None:
             scenario_params["retire_solver_n"] = solver_n
             scenario_params["retire_solver_max_iter"] = solver_max_iter
         scenario_params["events"] = list(st.session_state.life_events_list)
-        scenario_params["shift_allocation_at_retirement"] = shift_allocation_at_retirement
-        if retirement_stock_alloc is not None:
-            scenario_params["retirement_stock_alloc"] = retirement_stock_alloc
+        # Keys match the sidebar widgets, so loading restores them directly.
+        scenario_params["allocation_strategy"] = STRATEGY_LABELS[glidepath["kind"] if glidepath else "constant"]
+        if glidepath is not None:
+            scenario_params["retirement_stock_alloc"] = glidepath["at_retirement"]
+            if "years_before" in glidepath:
+                scenario_params["glide_years_before"] = glidepath["years_before"]
+            if glidepath["kind"] == "tent":
+                scenario_params["tent_end_alloc"] = glidepath["end"]
+                scenario_params["tent_end_age"] = glidepath["end_age"]
         scenario_params["model_gkv_gap"] = model_gkv_gap
         if model_gkv_gap:
             scenario_params["gkv_zusatzbeitrag"] = gkv_zusatzbeitrag
@@ -1378,7 +1735,8 @@ if st.session_state.results is not None:
             ### Stock Allocation
             - Stock share: `{asset_allocation}%`
             - Rebalance: `{rebalance}`
-            - Rebalance threshold: `{rebalance_threshold}%`
+            - Rebalance threshold: `{rebalance_threshold}%` (cashflows), `{sell_rebalance_band}%` (selling)
+            - Strategy: `{describe_glidepath(glidepath) if glidepath else "constant"}`
             - PDF: `{pdf}`
             - Avg. return: `{average_annual_return}%`
             - Std. dev.: `{std_on_return}%`
@@ -1393,6 +1751,7 @@ if st.session_state.results is not None:
             - Avg. return: `{average_annual_return_fi}%`
             - Std. dev.: `{std_on_return_fi}%`
             - TER: `{ter_fi}%`
+            - Yield follows inflation: `{cash_rate_linked}`
 
             ### Crash Settings
             - Crash enabled: `{crash}`
